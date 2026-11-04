@@ -387,9 +387,7 @@ const App = () => {
   const [navDate, setNavDate] = useState(new Date());
   const [hideBalance, setHideBalance] = useState(true);
   const [toast, setToast] = useState({ show: false, msg: '' });
-  const [loginData, setLoginData] = useState({ email: '', password: '' });
   const [authError, setAuthError] = useState(null);
-  const [isRegistering, setIsRegistering] = useState(false);
   const [minIncomeT, setMinIncomeT] = useState(true);
   const [minExpenseT, setMinExpenseT] = useState(true);
   const [minBudgets, setMinBudgets] = useState(true);
@@ -413,44 +411,23 @@ const App = () => {
   };
 
   const AUTH_ERROR_MESSAGES = {
-    'auth/user-not-found': 'No existe ninguna cuenta con ese email.',
-    'auth/wrong-password': 'La contraseña es incorrecta.',
-    'auth/invalid-credential': 'Email o contraseña incorrectos.',
-    'auth/invalid-email': 'El email no es válido.',
-    'auth/too-many-requests': 'Demasiados intentos fallidos. Esperá unos minutos o restablecé tu contraseña.',
+    'auth/popup-closed-by-user': 'Cerraste la ventana de Google antes de terminar.',
+    'auth/popup-blocked': 'El navegador bloqueó la ventana de Google. Permití ventanas emergentes e intentá de nuevo.',
+    'auth/unauthorized-domain': 'Este sitio no está autorizado para iniciar sesión con Google (falta agregarlo en Firebase).',
     'auth/network-request-failed': 'Error de conexión. Revisá tu internet e intentá de nuevo.',
-    'auth/email-already-in-use': 'Ya existe una cuenta con ese email.',
-    'auth/weak-password': 'La contraseña debe tener al menos 6 caracteres.',
+    'auth/too-many-requests': 'Demasiados intentos. Esperá un momento e intentá de nuevo.',
   };
 
-  const handleLogin = (e) => {
-    e.preventDefault();
+  const handleGoogleSignIn = () => {
     setLoading(true);
     setAuthError(null);
-    if (isRegistering) {
-      auth.createUserWithEmailAndPassword(loginData.email, loginData.password)
-        .catch((err) => {
-          setAuthError(AUTH_ERROR_MESSAGES[err.code] || err.message || "Error al crear la cuenta");
-          setLoading(false);
-        });
-    } else {
-      auth.signInWithEmailAndPassword(loginData.email, loginData.password)
-        .catch((err) => {
-          setAuthError(AUTH_ERROR_MESSAGES[err.code] || `Error al ingresar (${err.code || err.message}).`);
-          setLoading(false);
-        });
-    }
-  };
-
-  const handleResetPassword = () => {
-    if (!loginData.email) {
-      setAuthError("Escribí tu email arriba y después tocá 'Olvidé mi contraseña'.");
-      return;
-    }
-    setAuthError(null);
-    auth.sendPasswordResetEmail(loginData.email)
-      .then(() => showToast("Te enviamos un email para restablecer tu contraseña"))
-      .catch((err) => setAuthError(AUTH_ERROR_MESSAGES[err.code] || err.message || "No se pudo enviar el email de recuperación"));
+    const provider = new firebase.auth.GoogleAuthProvider();
+    auth.signInWithPopup(provider)
+      .catch((err) => {
+        if (err.code === 'auth/cancelled-popup-request') { setLoading(false); return; }
+        setAuthError(AUTH_ERROR_MESSAGES[err.code] || `Error al ingresar (${err.code || err.message}).`);
+        setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -659,20 +636,13 @@ const App = () => {
       <div className="bg-slate-900 text-white p-5 rounded-[2.5rem] mb-6 shadow-2xl inline-block mx-auto"><Icons.Wallet /></div>
       <h1 className="text-4xl font-black text-slate-900 mb-2 tracking-tighter leading-none">Platita</h1>
       <p className="text-slate-500 mb-10 text-sm font-medium">Gestión inteligente de tus finanzas.</p>
-      <form onSubmit={handleLogin} className="w-full max-w-xs space-y-4 mx-auto">
-        <input type="email" required className="w-full p-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none" placeholder="Email" value={loginData.email} onChange={e=>setLoginData({...loginData, email: e.target.value})} />
-        <input type="password" required className="w-full p-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none" placeholder="Contraseña" value={loginData.password} onChange={e=>setLoginData({...loginData, password: e.target.value})} />
+      <div className="w-full max-w-xs space-y-4 mx-auto">
         {authError && <p className="text-rose-500 text-xs font-bold">{authError}</p>}
-        <button type="submit" className="w-full bg-slate-900 text-white py-5 rounded-[1.5rem] font-black text-lg shadow-xl active:scale-95 transition-transform">{isRegistering ? "Crear Cuenta" : "Ingresar"}</button>
-        {!isRegistering && (
-          <button type="button" onClick={handleResetPassword} className="w-full text-slate-400 hover:text-slate-700 text-xs font-bold transition-colors">
-            ¿Olvidaste tu contraseña?
-          </button>
-        )}
-        <button type="button" onClick={() => { setIsRegistering(!isRegistering); setAuthError(null); }} className="w-full text-slate-500 hover:text-slate-800 text-xs font-bold mt-2 transition-colors">
-          {isRegistering ? "¿Ya tienes cuenta? Ingresa aquí" : "¿No tienes cuenta? Regístrate aquí"}
+        <button type="button" onClick={handleGoogleSignIn} className="w-full bg-slate-900 text-white py-5 rounded-[1.5rem] font-black text-lg shadow-xl active:scale-95 transition-transform flex items-center justify-center gap-3">
+          <svg width="20" height="20" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.611,20.083H42V20H24v8h11.303c-1.649,4.657-6.08,8-11.303,8c-6.627,0-12-5.373-12-12 s5.373-12,12-12c3.059,0,5.842,1.154,7.961,3.039l5.657-5.657C34.046,6.053,29.268,4,24,4C12.955,4,4,12.955,4,24s8.955,20,20,20 s20-8.955,20-20C44,22.659,43.862,21.35,43.611,20.083z"/><path fill="#FF3D00" d="M6.306,14.691l6.571,4.819C14.655,15.108,18.961,12,24,12c3.059,0,5.842,1.154,7.961,3.039 l5.657-5.657C34.046,6.053,29.268,4,24,4C16.318,4,9.656,8.337,6.306,14.691z"/><path fill="#4CAF50" d="M24,44c5.166,0,9.86-1.977,13.409-5.192l-6.19-5.238C29.211,35.091,26.715,36,24,36 c-5.202,0-9.619-3.317-11.283-7.946l-6.522,5.025C9.505,39.556,16.227,44,24,44z"/><path fill="#1976D2" d="M43.611,20.083H42V20H24v8h11.303c-0.792,2.237-2.231,4.166-4.087,5.571 c0.001-0.001,0.002-0.001,0.003-0.002l6.19,5.238C36.971,39.205,44,34,44,24C44,22.659,43.862,21.35,43.611,20.083z"/></svg>
+          Ingresar con Google
         </button>
-      </form>
+      </div>
     </div>
   );
 
