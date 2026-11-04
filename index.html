@@ -412,6 +412,17 @@ const App = () => {
     setTimeout(() => setToast({ show: false, msg: '' }), 3000);
   };
 
+  const AUTH_ERROR_MESSAGES = {
+    'auth/user-not-found': 'No existe ninguna cuenta con ese email.',
+    'auth/wrong-password': 'La contraseña es incorrecta.',
+    'auth/invalid-credential': 'Email o contraseña incorrectos.',
+    'auth/invalid-email': 'El email no es válido.',
+    'auth/too-many-requests': 'Demasiados intentos fallidos. Esperá unos minutos o restablecé tu contraseña.',
+    'auth/network-request-failed': 'Error de conexión. Revisá tu internet e intentá de nuevo.',
+    'auth/email-already-in-use': 'Ya existe una cuenta con ese email.',
+    'auth/weak-password': 'La contraseña debe tener al menos 6 caracteres.',
+  };
+
   const handleLogin = (e) => {
     e.preventDefault();
     setLoading(true);
@@ -419,16 +430,27 @@ const App = () => {
     if (isRegistering) {
       auth.createUserWithEmailAndPassword(loginData.email, loginData.password)
         .catch((err) => {
-          setAuthError(err.message || "Error al crear la cuenta");
+          setAuthError(AUTH_ERROR_MESSAGES[err.code] || err.message || "Error al crear la cuenta");
           setLoading(false);
         });
     } else {
       auth.signInWithEmailAndPassword(loginData.email, loginData.password)
-        .catch(() => {
-          setAuthError("Email o contraseña incorrectos");
+        .catch((err) => {
+          setAuthError(AUTH_ERROR_MESSAGES[err.code] || `Error al ingresar (${err.code || err.message}).`);
           setLoading(false);
         });
     }
+  };
+
+  const handleResetPassword = () => {
+    if (!loginData.email) {
+      setAuthError("Escribí tu email arriba y después tocá 'Olvidé mi contraseña'.");
+      return;
+    }
+    setAuthError(null);
+    auth.sendPasswordResetEmail(loginData.email)
+      .then(() => showToast("Te enviamos un email para restablecer tu contraseña"))
+      .catch((err) => setAuthError(AUTH_ERROR_MESSAGES[err.code] || err.message || "No se pudo enviar el email de recuperación"));
   };
 
   useEffect(() => {
@@ -642,6 +664,11 @@ const App = () => {
         <input type="password" required className="w-full p-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none" placeholder="Contraseña" value={loginData.password} onChange={e=>setLoginData({...loginData, password: e.target.value})} />
         {authError && <p className="text-rose-500 text-xs font-bold">{authError}</p>}
         <button type="submit" className="w-full bg-slate-900 text-white py-5 rounded-[1.5rem] font-black text-lg shadow-xl active:scale-95 transition-transform">{isRegistering ? "Crear Cuenta" : "Ingresar"}</button>
+        {!isRegistering && (
+          <button type="button" onClick={handleResetPassword} className="w-full text-slate-400 hover:text-slate-700 text-xs font-bold transition-colors">
+            ¿Olvidaste tu contraseña?
+          </button>
+        )}
         <button type="button" onClick={() => { setIsRegistering(!isRegistering); setAuthError(null); }} className="w-full text-slate-500 hover:text-slate-800 text-xs font-bold mt-2 transition-colors">
           {isRegistering ? "¿Ya tienes cuenta? Ingresa aquí" : "¿No tienes cuenta? Regístrate aquí"}
         </button>
