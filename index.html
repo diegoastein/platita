@@ -328,37 +328,240 @@ const sheetPayloadItem = (id, t) => {
     isCardPayment: !!t.isCardPayment
   };
 };
+// --- PUENTE CON EL SCRIPT DE LA PLANILLA (versión 2) ---
+// El script de la planilla solo lee y escribe filas de Gastos extras y Pagos mensuales.
+// Todo lo que sigue (qué fila es de cada gasto, categorías, estados, lo que Claude anotó para confirmar)
+// se decide acá, así los cambios se publican en Platita sin volver a pegar el script.
+const SCRIPT_VERSION = 2;
+const scriptCall = async (payload) => {
+  const idToken = await auth.currentUser.getIdToken();
+  // text/plain evita el preflight CORS, que Apps Script no contesta
+  const res = await fetch(sheetSync.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ idToken, ...payload })
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'Error de la planilla');
+  if (data.version !== SCRIPT_VERSION) throw new Error('el script de la planilla es el viejo; hay que pegar el nuevo (apps-script/Code.gs del repo)');
+  return data;
+};
+const HOJA_EXTRAS = 'Gastos', X_ID = 7, ENC_ID = 'ID Platita';
+const HOJA_PAGOS = 'Pagos', ENC_CLAVE = 'Nombre en Platita';
+const PCOL = { item: 1, empresa: 2, importe: 3, vto: 4, como: 6, fuente: 7, estado: 8, clave: 10 };
+const HOJA_INGRESOS = 'Ingresos';
+const ICOL = { fecha: 1, concepto: 2, monto: 3, fuente: 4, cobrado: 5, estado: 6, id: 7 };
+const CATEGORIAS_PLANILLA = {
+  'Salud': ['Obra Social / Prepaga', 'Farmacia', 'Médico / Clínica', 'Dentista', 'Oftalmólogo', 'Psicólogo',
+    'Nutricionista', 'Kinesiología', 'Análisis Clínicos', 'Óptica', 'Suplementos'],
+  'Auto': ['Combustible', 'Peaje', 'Estacionamiento', 'Seguro Vehículo', 'Patente', 'Mantenimiento Vehículo', 'Lavado de Auto'],
+  'Salidas': ['Café y Bebidas', 'Comida Rápida', 'Restaurante', 'Delivery', 'Heladería', 'Cine', 'Teatro',
+    'Salidas / Bares', 'Viajes y Turismo', 'Música / Conciertos'],
+  'Tecnología': ['Celular', 'Computadora / Tablet', 'Accesorios Tech', 'Software', 'Suscripciones Online', 'Reparación Tech'],
+  'Trámites': ['AFIP / Impuestos', 'Monotributo', 'ABL / Inmobiliario', 'Ingresos Brutos', 'Tasas Municipales'],
+  'Regalos': ['Regalos', 'Cumpleaños y Eventos', 'Donaciones'],
+  'Hogar y reparaciones': ['Supermercado', 'Almacén', 'Carnicería', 'Verdulería', 'Panadería', 'Fiambrería', 'Pescadería',
+    'Dietética', 'Reparaciones', 'Muebles', 'Electrodomésticos', 'Limpieza del Hogar', 'Decoración', 'Jardinería',
+    'Materiales de Construcción', 'Mano de Obra', 'Plomería', 'Electricidad del Hogar']
+};
+const categoriaPlanilla = (cat) => {
+  if (CATEGORIAS_PLANILLA[cat]) return cat;
+  for (const grupo in CATEGORIAS_PLANILLA) if (CATEGORIAS_PLANILLA[grupo].includes(cat)) return grupo;
+  return 'Otros';
+};
+const numeroPlanilla = (v) => {
+  if (typeof v === 'number') return v;
+  const t = String(v || '').replace(/[^0-9,.-]/g, '');
+  if (!t) return 0;
+  return Number(t.replace(/\./g, '').replace(',', '.')) || 0; // "$ 1.234,56" -> 1234.56
+};
+const fechaIsoPlanilla = (v) => {
+  const t = String(v || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
+  const m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  return m ? m[3] + '-' + m[2].padStart(2, '0') + '-' + m[1].padStart(2, '0') : '';
+};
+const diaDelMes = (v) => {
+  if (typeof v === 'number') return v >= 1 && v <= 31 ? v : null;
+  const t = String(v || '').trim();
+  let m = t.match(/^\d{4}-\d{2}-(\d{2})$/) || t.match(/^(\d{1,2})\/\d{1,2}\/\d{4}$/) || t.match(/^(\d{1,2})$/);
+  return m && Number(m[1]) >= 1 && Number(m[1]) <= 31 ? Number(m[1]) : null;
+};
+const filaExtras = (it, hoy) => {
+  const fecha = /^\d{4}-\d{2}-\d{2}$/.test(String(it.date || '')) ? it.date : hoy;
+  const medio = it.paymentMethod === 'credit' ? (it.card || 'Tarjeta de crédito') : 'Débito / efectivo';
+  const notas = ['Platita',
+    it.category ? 'categoría ' + it.category : '',
+    Number(it.cuotas) > 1 ? 'total en ' + it.cuotas + ' cuotas' : '',
+    it.note || ''
+  ].filter(Boolean).join('. ');
+  return [{ fecha }, String(it.name || ''), Number(it.amount) || 0, categoriaPlanilla(it.category), medio, notas, String(it.id)];
+};
+// Gastos fijos -> Pagos mensuales: la fila se reconoce por la columna J ("Nombre en Platita") o por el nombre;
+// si coincide más de una fila no se toca y vuelve en "sinEmparejar"; si no hay ninguna, se agrega al final.
+const planFijos = (fijos, h, hoy) => {
+  const mesActual = hoy.slice(0, 7), mm = hoy.slice(5, 7), aaaa = hoy.slice(0, 4);
+  const hoyDM = hoy.slice(8, 10) + '/' + mm;
+  const ops = [], grupos = [], sinEmparejar = [];
+  if ((h.textos[0] || [])[PCOL.clave - 1] !== ENC_CLAVE) ops.push({ tipo: 'celdas', fila: 1, col: PCOL.clave, valores: [[ENC_CLAVE]] });
+  const filas = h.valores.slice(1).map((r, i) => ({
+    fila: i + 2, item: String(r[PCOL.item - 1] || ''), empresa: String(r[PCOL.empresa - 1] || ''),
+    clave: String(r[PCOL.clave - 1] || '').trim(), estado: String((h.textos[i + 1] || [])[PCOL.estado - 1] || '').trim()
+  }));
+  let siguiente = h.valores.length + 1;
+  fijos.forEach(it => {
+    if (!it.name || String(it.date || '').slice(0, 7) !== mesActual) return; // solo el mes en curso
+    const clave = normTxt(it.name);
+    let f = filas.find(x => x.clave && normTxt(x.clave) === clave);
+    if (!f) {
+      const buscadas = palabrasDe(it.name);
+      const cand = buscadas.length ? filas.filter(x => {
+        if (x.clave) return false;
+        const w = palabrasDe(x.item + ' ' + x.empresa);
+        return buscadas.every(b => w.includes(b));
+      }) : [];
+      if (cand.length > 1) { sinEmparejar.push(it.name); return; }
+      f = cand[0];
+    }
+    const importe = Number(it.amount) || 0;
+    let estado = 'Pendiente';
+    if (it.paid && it.paymentType === 'partial') estado = 'Pago parcial $' + (Number(it.paidAmount) || 0).toLocaleString('es-AR') + ' ' + hoyDM;
+    else if (it.paid) estado = 'Pagado ' + hoyDM;
+    const grupo = grupos.length; grupos.push(0);
+    const op = (o) => { ops.push({ ...o, grupo }); grupos[grupo]++; };
+    if (!f) {
+      const como = it.isAutoDebit ? 'Débito automático en tarjeta' + (it.card ? ' ' + it.card : '') : it.isCardPayment ? 'Pago de tarjeta' : '';
+      // El vencimiento es un día del mes (por ejemplo 10): va como texto para que no se vea como 10/01/1900
+      op({ tipo: 'agregar', valores: [it.name, '', importe, it.dueDay ? String(it.dueDay) : '', 'Mensual', como, 'Platita', estado, '', it.name],
+        texto: [PCOL.vto], unico: { col: PCOL.clave, valor: it.name } });
+      filas.push({ fila: siguiente++, item: it.name, empresa: '', clave: it.name, estado });
+      return;
+    }
+    const si = [{ col: PCOL.item, valor: f.item }];
+    // No pisar con "Pendiente" un pago de este mes ya anotado ("Pagado 15/12" o "Pagado 12/2026")
+    const pagadoEsteMes = /^Pagado/i.test(f.estado) && (new RegExp('\\d{1,2}/' + mm + '$').test(f.estado) || f.estado.includes(mm + '/' + aaaa));
+    if (!(estado === 'Pendiente' && pagadoEsteMes)) { op({ tipo: 'celdas', fila: f.fila, col: PCOL.estado, valores: [[estado]], si }); f.estado = estado; }
+    if (importe > 0) op({ tipo: 'celdas', fila: f.fila, col: PCOL.importe, valores: [[importe]], si });
+    if (!f.clave) { op({ tipo: 'celdas', fila: f.fila, col: PCOL.clave, valores: [[it.name]], si }); f.clave = it.name; }
+  });
+  return { ops, grupos, sinEmparejar };
+};
 const syncToSheet = async (action, items) => {
   if (!sheetSync.url || !auth.currentUser || !items.length) return { ok: true, skipped: true };
   try {
-    const idToken = await auth.currentUser.getIdToken();
-    // text/plain evita el preflight CORS, que Apps Script no contesta
-    const res = await fetch(sheetSync.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ idToken, action, items })
+    const fijos = items.filter(it => it && it.type === 'recurring');
+    const extras = items.filter(it => it && it.type !== 'recurring' && it.id);
+    if (action === 'delete') {
+      if (!extras.length) return { ok: true, borrados: 0 };
+      const r = await scriptCall({ action: 'leer', lecturas: [{ libro: 'extras', hoja: HOJA_EXTRAS }] });
+      const h = r.hojas[0];
+      if (!h.existe) throw new Error('No encuentro la pestaña ' + HOJA_EXTRAS);
+      const ids = h.textos.map(f => String(f[X_ID - 1] || ''));
+      const filas = [];
+      extras.forEach(it => { const i = ids.indexOf(String(it.id)); if (i >= 1) filas.push(i + 1); });
+      if (!filas.length) return { ok: true, borrados: 0 };
+      filas.sort((a, b) => b - a); // de abajo hacia arriba, así no se corren las filas
+      const w = await scriptCall({ action: 'escribir', tandas: [{ libro: 'extras', hoja: HOJA_EXTRAS,
+        ops: filas.map(f => ({ tipo: 'borrar', fila: f, si: [{ col: X_ID, valor: ids[f - 1] }] })) }] });
+      return { ok: true, borrados: w.tandas[0].filter(x => x.hecho).length };
+    }
+    const lecturas = [{ libro: 'extras', hoja: HOJA_EXTRAS }];
+    if (fijos.length) lecturas.push({ libro: 'pagos', hoja: HOJA_PAGOS });
+    const r = await scriptCall({ action: 'leer', lecturas });
+    const res = { ok: true, nuevos: 0, actualizados: 0 };
+    const tandas = [];
+    if (extras.length) {
+      const h = r.hojas[0];
+      if (!h.existe) throw new Error('No encuentro la pestaña ' + HOJA_EXTRAS);
+      const ops = [];
+      if ((h.textos[0] || [])[X_ID - 1] !== ENC_ID) ops.push({ tipo: 'celdas', fila: 1, col: X_ID, valores: [[ENC_ID]] });
+      // Cada fila lleva el id de Platita en la columna G: si ya está, se actualiza; nunca queda dos veces
+      extras.forEach(it => ops.push({ tipo: 'agregar', valores: filaExtras(it, r.hoy), unico: { col: X_ID, valor: String(it.id) },
+        siExiste: 'actualizar', formatoDe: { fila: 2, cols: [1, 3] } }));
+      tandas.push({ libro: 'extras', hoja: HOJA_EXTRAS, ops });
+    }
+    let plan = null;
+    if (fijos.length) {
+      const h = r.hojas[1];
+      if (!h.existe) throw new Error('No encuentro la pestaña ' + HOJA_PAGOS + ' en Pagos mensuales');
+      plan = planFijos(fijos, h, r.hoy);
+      res.sinEmparejar = plan.sinEmparejar;
+      res.fijos = 0;
+      if (plan.ops.length) tandas.push({ libro: 'pagos', hoja: HOJA_PAGOS, ops: plan.ops });
+    }
+    if (!tandas.length) return res;
+    const w = await scriptCall({ action: 'escribir', tandas });
+    tandas.forEach((t, k) => {
+      const rs = w.tandas[k] || [];
+      if (t.libro === 'extras') {
+        rs.forEach((x, j) => { if (t.ops[j].tipo === 'agregar' && x.hecho) x.existia ? res.actualizados++ : res.nuevos++; });
+      } else {
+        const ok = plan.grupos.map(() => true);
+        rs.forEach((x, j) => { const g = t.ops[j].grupo; if (g !== undefined && !x.hecho) ok[g] = false; });
+        res.fijos = ok.filter(Boolean).length;
+      }
     });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Error de la planilla');
-    return data;
+    return res;
   } catch (err) {
     console.warn('[Planilla]', err);
     return { ok: false, error: err.message };
   }
 };
-// Pedidos al mismo script en el otro sentido: leer lo que Claude anotó y anotar lo que se confirmó.
+// Sentido inverso: lo que Claude anotó en Pagos mensuales (importes, vencimientos, ingresos) para confirmar en Platita
+const leerParaConfirmar = async () => {
+  const r = await scriptCall({ action: 'leer', lecturas: [{ libro: 'pagos', hoja: HOJA_PAGOS }, { libro: 'pagos', hoja: HOJA_INGRESOS }] });
+  const [pg, ing] = r.hojas;
+  const res = { ok: true, mes: r.hoy.slice(0, 7), fijos: [], ingresos: [] };
+  pg.valores.slice(1).forEach((v, i) => {
+    const t = pg.textos[i + 1] || [];
+    const importe = numeroPlanilla(v[PCOL.importe - 1]);
+    if (!v[PCOL.item - 1] || importe <= 0) return;
+    res.fijos.push({
+      fila: i + 2, item: String(v[PCOL.item - 1]).trim(), empresa: String(v[PCOL.empresa - 1] || '').trim(), importe,
+      dia: diaDelMes(v[PCOL.vto - 1]), vencimiento: t[PCOL.vto - 1], estado: t[PCOL.estado - 1], fuente: t[PCOL.fuente - 1],
+      como: t[PCOL.como - 1], clave: String(v[PCOL.clave - 1] || '').trim()
+    });
+  });
+  ing.valores.slice(1).forEach((v, i) => {
+    const estado = normTxt(v[ICOL.estado - 1]);
+    if (estado && estado !== 'para confirmar') return;
+    const monto = numeroPlanilla(v[ICOL.monto - 1]);
+    if (!v[ICOL.concepto - 1] || monto <= 0) return;
+    res.ingresos.push({
+      fila: i + 2, fecha: fechaIsoPlanilla(v[ICOL.fecha - 1]), concepto: String(v[ICOL.concepto - 1]).trim(), monto,
+      fuente: String(v[ICOL.fuente - 1] || '').trim(), cobrado: /^s[ií]/i.test(String(v[ICOL.cobrado - 1] || '').trim())
+    });
+  });
+  return res;
+};
+// Anota en la planilla lo que se confirmó o descartó; antes revisa que la fila siga siendo la misma
+const anotarConfirmacion = async (ack) => {
+  const fila = Number(ack.fila);
+  if (!(fila >= 2)) throw new Error('Fila inválida');
+  if (ack.tipo === 'fijo') {
+    if (!ack.nombre) return { ok: true };
+    const w = await scriptCall({ action: 'escribir', tandas: [{ libro: 'pagos', hoja: HOJA_PAGOS, ops: [{ tipo: 'celdas', fila, col: PCOL.clave,
+      valores: [[String(ack.nombre)]], si: [{ col: PCOL.item, valor: ack.item }, { col: PCOL.clave, valor: '' }] }] }] });
+    const x = w.tandas[0][0];
+    if (!x.hecho && x.col === PCOL.item) throw new Error('La fila de Pagos mensuales cambió; volvé a revisar');
+    return { ok: true };
+  }
+  if (ack.tipo === 'ingreso') {
+    const si = [{ col: ICOL.concepto, valor: ack.concepto }, { col: ICOL.monto, valor: Number(ack.monto), monto: true }];
+    const ops = [{ tipo: 'celdas', fila, col: ICOL.estado, valores: [[ack.estado === 'Descartado' ? 'Descartado' : 'En Platita']], si }];
+    if (ack.platitaId) ops.push({ tipo: 'celdas', fila, col: ICOL.id, valores: [[String(ack.platitaId)]], si });
+    const w = await scriptCall({ action: 'escribir', tandas: [{ libro: 'pagos', hoja: HOJA_INGRESOS, ops }] });
+    if (!w.tandas[0].every(x => x.hecho)) throw new Error('La fila de Ingresos cambió; volvé a revisar');
+    return { ok: true };
+  }
+  throw new Error('Tipo desconocido');
+};
 const sheetRequest = async (payload) => {
   if (!sheetSync.url || !auth.currentUser) return { ok: false, error: 'Sin planilla' };
   try {
-    const idToken = await auth.currentUser.getIdToken();
-    const res = await fetch(sheetSync.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ idToken, ...payload })
-    });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Error de la planilla');
-    return data;
+    if (payload.action === 'pull') return await leerParaConfirmar();
+    if (payload.action === 'ack') return await anotarConfirmacion(payload.ack || {});
+    throw new Error('Pedido desconocido');
   } catch (err) {
     console.warn('[Planilla]', err);
     return { ok: false, error: err.message };
