@@ -444,6 +444,7 @@ const App = () => {
   const [sheetUrl, setSheetUrl] = useState('');
   const [minSheet, setMinSheet] = useState(true);
   const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetResult, setSheetResult] = useState(null);
 
   useEffect(() => {
     if (darkMode) document.body.classList.add('dark');
@@ -676,13 +677,23 @@ const App = () => {
   const sendMonthToSheet = async () => {
     const gastos = stats.currentMonthItems.filter(i => i.type === 'daily' || i.type === 'recurring');
     if (!sheetSync.url) { showToast("Primero pegá la URL de la planilla"); return; }
-    if (gastos.length === 0) { showToast("No hay gastos este mes"); return; }
+    const d = new Date(navDate);
+    const mes = d.toLocaleDateString('es-AR', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+    const diarios = gastos.filter(i => i.type === 'daily').length;
+    const fijos = gastos.length - diarios;
+    if (gastos.length === 0) { setSheetResult({ ok: true, lines: [`No hay gastos diarios ni fijos cargados en ${mes}.`] }); return; }
+    setSheetResult(null);
     setSheetBusy(true);
     const r = await syncToSheet('upsert', gastos.map(i => sheetPayloadItem(i.id, i)));
     setSheetBusy(false);
-    if (!r.ok) { showToast("No se pudo mandar: " + r.error); return; }
-    const sinPar = (r.sinEmparejar || []).length;
-    showToast(`Extras: ${r.nuevos || 0} nuevo(s), ${r.actualizados || 0} actualizado(s). Fijos: ${r.fijos || 0} al día` + (sinPar ? `, ${sinPar} sin emparejar` : ''));
+    if (!r.ok) { setSheetResult({ ok: false, lines: [`Mandé ${diarios} gasto(s) diario(s) y ${fijos} fijo(s) de ${mes}, pero no llegaron.`, `Error: ${r.error}`] }); return; }
+    const sinPar = r.sinEmparejar || [];
+    setSheetResult({ ok: true, lines: [
+      `Mes: ${mes}.`,
+      `Gastos diarios mandados: ${diarios}. En Gastos extras: ${r.nuevos || 0} nuevo(s) y ${r.actualizados || 0} actualizado(s).`,
+      `Gastos fijos mandados: ${fijos}. En Pagos mensuales: ${r.fijos || 0} al día.`,
+      ...(sinPar.length ? [`Sin emparejar (no se tocaron): ${sinPar.join(', ')}.`] : [])
+    ] });
   };
 
   const exportCSV = () => {
@@ -922,6 +933,16 @@ const App = () => {
               <button onClick={sendMonthToSheet} disabled={sheetBusy || !sheetUrl} className="w-full flex items-center justify-center gap-3 bg-slate-50 border border-slate-100 p-5 rounded-2xl text-sm font-black text-slate-700 hover:bg-emerald-50 hover:border-emerald-200 hover:text-emerald-700 active:scale-95 transition-all disabled:opacity-50">
                 {sheetBusy ? 'Enviando...' : 'Enviar los gastos del mes a las planillas'}
               </button>
+              {sheetResult && (
+                <div className={`mt-4 p-4 rounded-2xl border text-sm ${sheetResult.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
+                  <div className="flex items-start gap-3">
+                    <div className="flex-1 space-y-1">
+                      {sheetResult.lines.map((l, i) => <p key={i}>{l}</p>)}
+                    </div>
+                    <button onClick={() => setSheetResult(null)} className="text-xs font-black px-3 py-1 rounded-full bg-white/70 border border-current/20">Cerrar</button>
+                  </div>
+                </div>
+              )}
             </SettingsSection>
 
             {/* PREFERENCIAS */}

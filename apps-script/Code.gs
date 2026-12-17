@@ -207,7 +207,10 @@ function guardarFijos_(fijos, pagosId) {
       fila = hoja.getLastRow() + 1;
       const como = it.isAutoDebit ? 'Débito automático en tarjeta' + (it.card ? ' ' + it.card : '')
         : it.isCardPayment ? 'Pago de tarjeta' : '';
-      hoja.getRange(fila, 1, 1, P_CLAVE).setValues([[it.name, '', importe, it.dueDay || '', 'Mensual', como, 'Platita', estado, '', it.name]]);
+      // El vencimiento es un día del mes (por ejemplo 10): se guarda como texto
+      // para que la columna, con formato de fecha, no lo muestre como 10/01/1900.
+      hoja.getRange(fila, 4).setNumberFormat('@');
+      hoja.getRange(fila, 1, 1, P_CLAVE).setValues([[it.name, '', importe, it.dueDay ? String(it.dueDay) : '', 'Mensual', como, 'Platita', estado, '', it.name]]);
     } else {
       // No pisar con "Pendiente" un pago de este mes ya anotado (por ejemplo, a mano):
       // "Pagado 15/12" o "Pagado 12/2026" cuentan como pagado en diciembre de 2026.
