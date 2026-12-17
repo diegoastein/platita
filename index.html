@@ -346,6 +346,38 @@ const syncToSheet = async (action, items) => {
     return { ok: false, error: err.message };
   }
 };
+// Pedidos al mismo script en el otro sentido: leer lo que Claude anotó y anotar lo que se confirmó.
+const sheetRequest = async (payload) => {
+  if (!sheetSync.url || !auth.currentUser) return { ok: false, error: 'Sin planilla' };
+  try {
+    const idToken = await auth.currentUser.getIdToken();
+    const res = await fetch(sheetSync.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ idToken, ...payload })
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Error de la planilla');
+    return data;
+  } catch (err) {
+    console.warn('[Planilla]', err);
+    return { ok: false, error: err.message };
+  }
+};
+const normTxt = (t) => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+const PALABRAS_VACIAS = ['de', 'del', 'la', 'el', 'los', 'las', 'y', 'en', 'tarjeta', 'cuota', 'pago', 'mensual'];
+const palabrasDe = (t) => normTxt(t).split(' ').filter(w => w.length >= 3 && !PALABRAS_VACIAS.includes(w));
+const categoriaFijo = (t) => {
+  const n = normTxt(t);
+  if (/\b(luz|edesur|edenor)\b/.test(n)) return 'Luz / Electricidad';
+  if (/\b(gas|metrogas|camuzzi)\b/.test(n)) return 'Gas';
+  if (/\bexpensas\b/.test(n)) return 'Expensas';
+  if (/\b(visa|mastercard|tarjeta)\b/.test(n)) return 'Tarjeta de Crédito';
+  if (/\b(internet|telecentro|personal|celular)\b/.test(n)) return 'Internet';
+  if (/\b(seguro|caja)\b/.test(n)) return 'Seguro de Vida';
+  if (/\b(plan|cuota|auto)\b/.test(n)) return 'Cuota / Préstamo';
+  return 'Otros';
+};
 
 // --- ICONOS ---
 const Icons = {
@@ -445,6 +477,10 @@ const App = () => {
   const [minSheet, setMinSheet] = useState(true);
   const [sheetBusy, setSheetBusy] = useState(false);
   const [sheetResult, setSheetResult] = useState(null);
+  const [sheetPull, setSheetPull] = useState(null);
+  const [pullDismissed, setPullDismissed] = useState([]);
+  const [pullBusy, setPullBusy] = useState(false);
+  const [pullDone, setPullDone] = useState([]);
 
   useEffect(() => {
     if (darkMode) document.body.classList.add('dark');
@@ -510,10 +546,131 @@ const App = () => {
       sheetSync.url = url;
       setSheetUrl(url);
     });
-    return () => { unsubTrans(); unsubTemp(); unsubIncTemp(); unsubBudgets(); unsubCards(); unsubCategories(); unsubSheet(); };
+    const unsubPull = rootRef.collection('settings').doc('sheetPull').onSnapshot(doc => {
+      setPullDismissed(doc.exists ? (doc.data().dismissed || []) : []);
+    });
+    return () => { unsubTrans(); unsubTemp(); unsubIncTemp(); unsubBudgets(); unsubCards(); unsubCategories(); unsubSheet(); unsubPull(); };
   }, [user]);
 
   useEffect(() => { sheetSync.cards = cards; }, [cards]);
+
+  // ---- Lo que Claude cargó en las planillas: se trae al abrir y se confirma con un toque ----
+  const pullFromSheet = async () => {
+    if (!sheetSync.url) return;
+    setPullBusy(true);
+    const r = await sheetRequest({ action: 'pull' });
+    setPullBusy(false);
+    if (r.ok) { setSheetPull(r); setPullDone([]); }
+    else showToast('No pude leer las planillas: ' + r.error);
+  };
+  useEffect(() => { if (user && sheetUrl) pullFromSheet(); }, [user, sheetUrl]);
+
+  const sheetSuggestions = useMemo(() => {
+    if (!sheetPull) return [];
+    const now = new Date();
+    const enMes = (it) => { if (!it.date) return false; const d = new Date(it.date); return d.getUTCMonth() === now.getUTCMonth() && d.getUTCFullYear() === now.getUTCFullYear(); };
+    const fijosMes = items.filter(i => i.type === 'recurring' && enMes(i));
+    const refs = new Set(items.map(i => i.sheetRef).filter(Boolean));
+    const out = [];
+    const mm = String(now.getUTCMonth() + 1).padStart(2, '0'), aaaa = String(now.getUTCFullYear());
+    (sheetPull.fijos || []).forEach(f => {
+      const nombres = f.clave ? [normTxt(f.clave)] : [normTxt(f.item), normTxt(f.item + ' ' + f.empresa)];
+      const match = fijosMes.find(i => nombres.includes(normTxt(i.name)));
+      if (match) {
+        // Ya está en Platita: solo se propone si Claude anotó otro monto o vencimiento
+        const cambios = {};
+        if (Math.abs((parseFloat(match.amount) || 0) - f.importe) > 0.5) cambios.amount = f.importe;
+        if (f.dia && Number(match.dueDay) !== f.dia) cambios.dueDay = f.dia;
+        if (!Object.keys(cambios).length) return;
+        const key = `fijo:${normTxt(match.name)}:${f.importe}:${f.dia || ''}`;
+        if (pullDismissed.includes(key) || pullDone.includes(key)) return;
+        out.push({ key, kind: 'fijoCambio', f, match, cambios });
+      } else if (!f.clave) {
+        // Fila de la planilla que nunca pasó por Platita
+        const ref = `fijo:${normTxt(f.item)}:${normTxt(f.empresa)}`;
+        const key = `fijoNuevo:${normTxt(f.item)}:${normTxt(f.empresa)}`;
+        if (refs.has(ref) || pullDismissed.includes(key) || pullDone.includes(key)) return;
+        const est = f.estado || '';
+        const pagado = /^pagado/i.test(est) && (new RegExp('\\d{1,2}/' + mm + '$').test(est) || est.includes(mm + '/' + aaaa));
+        // ¿Ya lo tiene en Platita con otro nombre? (todas las palabras del fijo están en Ítem + Empresa)
+        const deLaFila = palabrasDe(f.item + ' ' + f.empresa);
+        const parecidos = fijosMes.filter(i => { const w = palabrasDe(i.name); return w.length && w.every(x => deLaFila.includes(x)); });
+        out.push({ key, ref, kind: 'fijoNuevo', f, nombre: f.empresa ? `${f.item} ${f.empresa}` : f.item, pagado, parecido: parecidos.length === 1 ? parecidos[0] : null });
+      }
+    });
+    (sheetPull.ingresos || []).forEach(g => {
+      const ref = `ingreso:${g.fecha}:${g.monto}:${normTxt(g.concepto)}`;
+      const key = `ingreso:${g.fila}:${ref}`;
+      if (refs.has(ref) || pullDone.includes(key)) return;
+      const t = g.fecha ? new Date(g.fecha + 'T12:00:00Z').getTime() : now.getTime();
+      const parecido = items.find(i => i.type === 'income' && Math.abs((parseFloat(i.amount) || 0) - g.monto) < 1 && i.date && Math.abs(new Date(i.date).getTime() - t) <= 7 * 86400000);
+      out.push({ key, ref, kind: 'ingreso', g, parecido });
+    });
+    return out;
+  }, [sheetPull, items, pullDismissed, pullDone]);
+
+  const userRef = () => db.collection('artifacts').doc(appId).collection('users').doc(user.uid);
+  const marcarHecho = (s) => setPullDone(prev => [...prev, s.key]);
+  const descartarSugerencia = async (s) => {
+    marcarHecho(s);
+    if (s.kind === 'ingreso') {
+      const r = await sheetRequest({ action: 'ack', ack: { tipo: 'ingreso', fila: s.g.fila, concepto: s.g.concepto, monto: s.g.monto, estado: 'Descartado' } });
+      if (!r.ok) showToast('No se pudo anotar en la planilla: ' + r.error);
+    } else {
+      await userRef().collection('settings').doc('sheetPull').set({ dismissed: firebase.firestore.FieldValue.arrayUnion(s.key) }, { merge: true });
+    }
+  };
+  const confirmarSugerencia = async (s, vincular = false) => {
+    try {
+      if (s.kind === 'fijoCambio') {
+        await userRef().collection('transactions').doc(s.match.id).update(s.cambios);
+        marcarHecho(s);
+        showToast('Fijo actualizado');
+        return;
+      }
+      if (s.kind === 'fijoNuevo' && vincular && s.parecido) {
+        // Es el mismo fijo: se anota su nombre de Platita en la fila; en la próxima revisión se compara el monto
+        const r = await sheetRequest({ action: 'ack', ack: { tipo: 'fijo', fila: s.f.fila, item: s.f.item, nombre: s.parecido.name } });
+        if (!r.ok) { showToast('No se pudo anotar en la planilla: ' + r.error); return; }
+        marcarHecho(s);
+        await pullFromSheet();
+        return;
+      }
+      if (s.kind === 'fijoNuevo') {
+        await userRef().collection('transactions').add({
+          name: s.nombre, amount: s.f.importe, type: 'recurring', category: categoriaFijo(s.nombre),
+          dueDay: s.f.dia || 1, date: new Date().toISOString().split('T')[0] + 'T12:00:00Z', paid: s.pagado,
+          note: 'Cargado por Claude desde Pagos mensuales', sheetRef: s.ref,
+          createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+        marcarHecho(s);
+        sheetRequest({ action: 'ack', ack: { tipo: 'fijo', fila: s.f.fila, item: s.f.item, nombre: s.nombre } });
+        showToast('Fijo agregado');
+        return;
+      }
+      if (s.kind === 'ingreso') {
+        let id = s.parecido && vincular ? s.parecido.id : null;
+        if (id) {
+          await userRef().collection('transactions').doc(id).update({ sheetRef: s.ref });
+        } else {
+          const d = s.g.fecha || new Date().toISOString().split('T')[0];
+          const ref = await userRef().collection('transactions').add({
+            name: s.g.concepto, amount: s.g.monto, type: 'income', category: 'Ingreso',
+            dueDay: Number(d.slice(8, 10)) || 1, date: d + 'T12:00:00Z', paid: s.g.cobrado,
+            note: 'Cargado por Claude' + (s.g.fuente ? '. ' + s.g.fuente : ''), sheetRef: s.ref,
+            createdAt: firebase.firestore.FieldValue.serverTimestamp()
+          });
+          id = ref.id;
+        }
+        marcarHecho(s);
+        const r = await sheetRequest({ action: 'ack', ack: { tipo: 'ingreso', fila: s.g.fila, concepto: s.g.concepto, monto: s.g.monto, estado: 'En Platita', platitaId: id } });
+        showToast(r.ok ? 'Ingreso guardado' : 'Ingreso guardado; no se pudo anotar en la planilla');
+      }
+    } catch (err) {
+      showToast('Error al guardar: ' + err.message);
+    }
+  };
+
 
   const stats = useMemo(() => {
     const month = navDate.getUTCMonth();
@@ -816,7 +973,51 @@ const App = () => {
       </header>
 
       <main className="main-container space-y-8">
+        {view === 'dashboard' && sheetSuggestions.length > 0 && (
+          <div className="bg-white rounded-[2.5rem] border border-violet-100 shadow-sm p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-widest text-violet-500">Cargado por Claude</p>
+                <h3 className="text-lg font-black text-slate-800">Para confirmar ({sheetSuggestions.length})</h3>
+              </div>
+              <button onClick={pullFromSheet} disabled={pullBusy} className="text-xs font-black px-4 py-2 rounded-full bg-slate-50 border border-slate-100 text-slate-600 disabled:opacity-50">{pullBusy ? 'Revisando...' : 'Revisar de nuevo'}</button>
+            </div>
+            {sheetSuggestions.map(s => (
+              <div key={s.key} className="p-4 rounded-2xl bg-violet-50/60 border border-violet-100 flex flex-col md:flex-row md:items-center gap-3">
+                <div className="flex-1 text-sm text-slate-700">
+                  {s.kind === 'fijoCambio' && (<>
+                    <p className="font-black">{s.match.name}</p>
+                    <p>{s.cambios.amount !== undefined ? `Monto: ${formatCurrency(s.match.amount)} → ${formatCurrency(s.cambios.amount)}. ` : ''}{s.cambios.dueDay ? `Vence el ${s.cambios.dueDay}.` : ''}</p>
+                    {s.f.fuente && <p className="text-xs text-slate-500">{s.f.fuente}</p>}
+                  </>)}
+                  {s.kind === 'fijoNuevo' && (<>
+                    <p className="font-black">Gasto fijo nuevo: {s.nombre}</p>
+                    <p>{formatCurrency(s.f.importe)}{s.f.dia ? `, vence el ${s.f.dia}` : ''}{s.pagado ? ', ya pagado este mes' : ''}</p>
+                    {s.f.fuente && <p className="text-xs text-slate-500">{s.f.fuente}</p>}
+                    {s.parecido && <p className="text-xs text-amber-600 font-bold">¿Es tu fijo "{s.parecido.name}" ({formatCurrency(s.parecido.amount)})?</p>}
+                  </>)}
+                  {s.kind === 'ingreso' && (<>
+                    <p className="font-black">Ingreso: {s.g.concepto}</p>
+                    <p>{formatCurrency(s.g.monto)}{s.g.fecha ? `, ${s.g.fecha.split('-').reverse().join('/')}` : ''}{s.g.cobrado ? ', cobrado' : ', por cobrar'}</p>
+                    {s.g.fuente && <p className="text-xs text-slate-500">{s.g.fuente}</p>}
+                    {s.parecido && <p className="text-xs text-amber-600 font-bold">Ya tenés "{s.parecido.name}" por {formatCurrency(s.parecido.amount)}. ¿Es el mismo?</p>}
+                  </>)}
+                </div>
+                <div className="flex gap-2 flex-wrap">
+                  {s.parecido ? (<>
+                    <button onClick={() => confirmarSugerencia(s, true)} className="text-xs font-black px-4 py-2 rounded-full bg-violet-600 text-white">Es el mismo</button>
+                    <button onClick={() => confirmarSugerencia(s)} className="text-xs font-black px-4 py-2 rounded-full bg-white border border-violet-200 text-violet-700">Agregar igual</button>
+                  </>) : (
+                    <button onClick={() => confirmarSugerencia(s)} className="text-xs font-black px-4 py-2 rounded-full bg-violet-600 text-white">{s.kind === 'fijoCambio' ? 'Actualizar' : 'Agregar'}</button>
+                  )}
+                  <button onClick={() => descartarSugerencia(s)} className="text-xs font-black px-4 py-2 rounded-full bg-white border border-slate-200 text-slate-500">Descartar</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
         {view === 'dashboard' && <DashboardView stats={stats} onNavigate={setView} />}
+
         {view === 'analysis' && <AnalysisView currentMonthItems={stats.currentMonthItems} stats={stats} items={items} navDate={navDate} budgets={budgets} cards={cards} />}
         {(view === 'income' || view === 'recurring' || view === 'daily') && (
           <ListView

@@ -14,6 +14,11 @@
  *   no se toca nada y vuelve en "sinEmparejar" (se resuelve anotando el nombre en la columna J).
  *   Solo se toca el estado con fijos del mes en curso.
  *
+ * Sentido inverso (action "pull"): Platita pide los importes y vencimientos de Pagos mensuales
+ *   y los ingresos de la pestaña "Ingresos" que Claude anotó desde el mail, y se los muestra a Diego
+ *   como "cargado por Claude" para confirmar o descartar. Con action "ack" Platita anota en la
+ *   planilla lo que se confirmó o descartó (columna J en Pagos; Estado e ID Platita en Ingresos).
+ *
  * Solo acepta pedidos con una sesión válida de Platita de ese mail.
  * Cada fila lleva el id de Platita en la columna G, así un gasto nunca queda dos veces.
  */
@@ -45,6 +50,13 @@ function doPost(e) {
     const body = JSON.parse(e.postData.contents);
     const props = PropertiesService.getScriptProperties();
     verificarUsuario_(body.idToken, props.getProperty('PLATITA_API_KEY'), props.getProperty('EMAIL_PERMITIDO'));
+    if (body.action === 'pull') return json_(leer_(props.getProperty('PAGOS_ID')));
+    if (body.action === 'ack') {
+      const lockAck = LockService.getScriptLock();
+      lockAck.waitLock(20000);
+      try { return json_(confirmar_(body.ack || {}, props.getProperty('PAGOS_ID'))); }
+      finally { lockAck.releaseLock(); }
+    }
     const items = Array.isArray(body.items) ? body.items.slice(0, 500) : [];
 
     const lock = LockService.getScriptLock();
@@ -229,4 +241,106 @@ function guardarFijos_(fijos, pagosId) {
 
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+// ---------- Planillas -> Platita (lo que Claude anotó desde el mail) ----------
+const HOJA_INGRESOS = 'Ingresos';
+// Fecha | Concepto | Monto | De dónde salió | Cobrado | Estado | ID Platita
+const I_FECHA = 1, I_CONCEPTO = 2, I_MONTO = 3, I_FUENTE = 4, I_COBRADO = 5, I_ESTADO = 6, I_ID = 7;
+
+function numero_(v) {
+  if (typeof v === 'number') return v;
+  const t = String(v || '').replace(/[^0-9,.-]/g, '');
+  if (!t) return 0;
+  // "$ 1.234,56" -> 1234.56
+  return Number(t.replace(/\./g, '').replace(',', '.')) || 0;
+}
+function fechaIso_(v, tz) {
+  if (v instanceof Date) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  const m = String(v || '').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  return m ? m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2) : '';
+}
+function diaDelMes_(v) {
+  if (v instanceof Date) return v.getDate();
+  if (typeof v === 'number') return v >= 1 && v <= 31 ? v : null;
+  const t = String(v || '').trim();
+  let m = t.match(/^(\d{1,2})\/\d{1,2}\/\d{4}$/);
+  if (m) return Number(m[1]);
+  m = t.match(/^(\d{1,2})$/);
+  return m && Number(m[1]) >= 1 && Number(m[1]) <= 31 ? Number(m[1]) : null;
+}
+
+function leer_(pagosId) {
+  if (!pagosId) throw new Error('Falta la propiedad PAGOS_ID');
+  const libro = SpreadsheetApp.openById(pagosId);
+  const tz = Session.getScriptTimeZone();
+  const res = { ok: true, mes: Utilities.formatDate(new Date(), tz, 'yyyy-MM'), fijos: [], ingresos: [] };
+
+  const pagos = libro.getSheetByName(HOJA_PAGOS);
+  if (pagos && pagos.getLastRow() > 1) {
+    const n = pagos.getLastRow() - 1;
+    const valores = pagos.getRange(2, 1, n, P_CLAVE).getValues();
+    const textos = pagos.getRange(2, 1, n, P_CLAVE).getDisplayValues();
+    valores.forEach(function (r, i) {
+      const importe = numero_(r[P_IMPORTE - 1]);
+      if (!r[P_ITEM - 1] || importe <= 0) return;
+      res.fijos.push({
+        fila: i + 2,
+        item: String(r[P_ITEM - 1]).trim(),
+        empresa: String(r[P_EMPRESA - 1] || '').trim(),
+        importe: importe,
+        dia: diaDelMes_(r[P_VTO - 1]),
+        vencimiento: textos[i][P_VTO - 1],
+        estado: textos[i][P_ESTADO - 1],
+        fuente: textos[i][P_FUENTE - 1],
+        clave: String(r[P_CLAVE - 1] || '').trim()
+      });
+    });
+  }
+
+  const ing = libro.getSheetByName(HOJA_INGRESOS);
+  if (ing && ing.getLastRow() > 1) {
+    const n = ing.getLastRow() - 1;
+    ing.getRange(2, 1, n, I_ID).getValues().forEach(function (r, i) {
+      const estado = normalizar_(r[I_ESTADO - 1]);
+      if (estado && estado !== 'para confirmar') return;
+      const monto = numero_(r[I_MONTO - 1]);
+      if (!r[I_CONCEPTO - 1] || monto <= 0) return;
+      res.ingresos.push({
+        fila: i + 2,
+        fecha: fechaIso_(r[I_FECHA - 1], tz),
+        concepto: String(r[I_CONCEPTO - 1]).trim(),
+        monto: monto,
+        fuente: String(r[I_FUENTE - 1] || '').trim(),
+        cobrado: /^s[ií]/i.test(String(r[I_COBRADO - 1] || '').trim())
+      });
+    });
+  }
+  return res;
+}
+
+// Anota en la planilla lo que Diego confirmó o descartó en Platita.
+// Antes de escribir revisa que la fila siga siendo la misma (por si alguien movió filas).
+function confirmar_(ack, pagosId) {
+  const libro = SpreadsheetApp.openById(pagosId);
+  const fila = Number(ack.fila);
+  if (!(fila >= 2)) throw new Error('Fila inválida');
+  if (ack.tipo === 'fijo') {
+    const hoja = libro.getSheetByName(HOJA_PAGOS);
+    if (normalizar_(hoja.getRange(fila, P_ITEM).getValue()) !== normalizar_(ack.item)) throw new Error('La fila de Pagos mensuales cambió; volvé a revisar');
+    if (!hoja.getRange(fila, P_CLAVE).getValue() && ack.nombre) hoja.getRange(fila, P_CLAVE).setValue(String(ack.nombre));
+    return { ok: true };
+  }
+  if (ack.tipo === 'ingreso') {
+    const hoja = libro.getSheetByName(HOJA_INGRESOS);
+    if (!hoja) throw new Error('No encuentro la pestaña ' + HOJA_INGRESOS);
+    const r = hoja.getRange(fila, 1, 1, I_ID).getValues()[0];
+    if (normalizar_(r[I_CONCEPTO - 1]) !== normalizar_(ack.concepto) || Math.abs(numero_(r[I_MONTO - 1]) - Number(ack.monto)) > 0.5) {
+      throw new Error('La fila de Ingresos cambió; volvé a revisar');
+    }
+    hoja.getRange(fila, I_ESTADO).setValue(ack.estado === 'Descartado' ? 'Descartado' : 'En Platita');
+    if (ack.platitaId) hoja.getRange(fila, I_ID).setValue(String(ack.platitaId));
+    return { ok: true };
+  }
+  throw new Error('Tipo desconocido');
 }
