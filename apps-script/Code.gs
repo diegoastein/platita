@@ -1,10 +1,18 @@
 /**
- * Platita -> planilla "Gastos extras"
+ * Platita -> planillas "Gastos extras" y "Pagos mensuales"
  *
  * Va en la planilla: Extensiones > Apps Script. Se publica como aplicación web.
  * Propiedades del script (Configuración del proyecto > Propiedades del script):
  *   PLATITA_API_KEY  apiKey del proyecto Firebase de Platita (la de index.html)
  *   EMAIL_PERMITIDO  el mail de Google con el que entrás a Platita
+ *   PAGOS_ID         el id de la planilla "Pagos mensuales" (lo que va entre /d/ y /edit en su URL)
+ *
+ * Gastos diarios: una fila por gasto en Gastos extras, con el id de Platita en la columna G.
+ * Gastos fijos: actualizan la fila que corresponde en Pagos mensuales (importe y estado del mes).
+ *   La fila se reconoce por el nombre; una vez emparejada queda anotada en la columna J.
+ *   Si no hay ninguna fila que coincida, se agrega una al final. Si coincide más de una,
+ *   no se toca nada y vuelve en "sinEmparejar" (se resuelve anotando el nombre en la columna J).
+ *   Solo se toca el estado con fijos del mes en curso.
  *
  * Solo acepta pedidos con una sesión válida de Platita de ese mail.
  * Cada fila lleva el id de Platita en la columna G, así un gasto nunca queda dos veces.
@@ -45,7 +53,14 @@ function doPost(e) {
       const hoja = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(HOJA);
       if (!hoja) throw new Error('No encuentro la pestaña ' + HOJA);
       if (hoja.getRange(1, COL_ID).getValue() !== ENCABEZADO_ID) hoja.getRange(1, COL_ID).setValue(ENCABEZADO_ID);
-      const res = body.action === 'delete' ? borrar_(hoja, items) : guardar_(hoja, items);
+      const fijos = items.filter(function (it) { return it && it.type === 'recurring'; });
+      const extras = items.filter(function (it) { return it && it.type !== 'recurring'; });
+      const res = body.action === 'delete' ? borrar_(hoja, extras) : guardar_(hoja, extras);
+      if (body.action !== 'delete' && fijos.length) {
+        const f = guardarFijos_(fijos, props.getProperty('PAGOS_ID'));
+        res.fijos = f.hechos;
+        res.sinEmparejar = f.sinEmparejar;
+      }
       res.ok = true;
       return json_(res);
     } finally {
@@ -134,6 +149,79 @@ function categoria_(cat) {
     if (CATEGORIAS[grupo].indexOf(cat) >= 0) return grupo;
   }
   return 'Otros';
+}
+
+// ---------- Gastos fijos -> Pagos mensuales ----------
+const HOJA_PAGOS = 'Pagos';
+const P_ITEM = 1, P_EMPRESA = 2, P_IMPORTE = 3, P_VTO = 4, P_FRECUENCIA = 5, P_COMO = 6, P_FUENTE = 7, P_ESTADO = 8, P_CLAVE = 10;
+const ENCABEZADO_CLAVE = 'Nombre en Platita';
+const PALABRAS_VACIAS = ['de', 'del', 'la', 'el', 'los', 'las', 'y', 'en', 'tarjeta', 'cuota', 'pago', 'mensual'];
+
+function normalizar_(t) {
+  return String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function palabras_(t) {
+  return normalizar_(t).split(' ').filter(function (w) { return w.length >= 3 && PALABRAS_VACIAS.indexOf(w) < 0; });
+}
+
+function guardarFijos_(fijos, pagosId) {
+  if (!pagosId) throw new Error('Falta la propiedad PAGOS_ID');
+  const hoja = SpreadsheetApp.openById(pagosId).getSheetByName(HOJA_PAGOS);
+  if (!hoja) throw new Error('No encuentro la pestaña ' + HOJA_PAGOS);
+  if (hoja.getRange(1, P_CLAVE).getValue() !== ENCABEZADO_CLAVE) hoja.getRange(1, P_CLAVE).setValue(ENCABEZADO_CLAVE);
+
+  const tz = Session.getScriptTimeZone();
+  const mesActual = Utilities.formatDate(new Date(), tz, 'yyyy-MM');
+  const hoy = Utilities.formatDate(new Date(), tz, 'dd/MM');
+  let hechos = 0;
+  const sinEmparejar = [];
+
+  fijos.forEach(function (it) {
+    if (!it.name || String(it.date || '').slice(0, 7) !== mesActual) return; // solo el mes en curso
+    const clave = normalizar_(it.name);
+    const ultima = hoja.getLastRow();
+    const datos = ultima > 1 ? hoja.getRange(2, 1, ultima - 1, P_CLAVE).getValues() : [];
+    let fila = -1;
+
+    // 1) ya emparejada antes
+    for (let i = 0; i < datos.length; i++) if (normalizar_(datos[i][P_CLAVE - 1]) === clave) { fila = i + 2; break; }
+    // 2) por nombre: todas las palabras del fijo están en Ítem + Empresa, y una sola fila coincide
+    if (fila < 0) {
+      const buscadas = palabras_(it.name);
+      const candidatas = [];
+      if (buscadas.length) datos.forEach(function (r, i) {
+        if (r[P_CLAVE - 1]) return;
+        const deLaFila = palabras_(r[P_ITEM - 1] + ' ' + r[P_EMPRESA - 1]);
+        if (buscadas.every(function (w) { return deLaFila.indexOf(w) >= 0; })) candidatas.push(i + 2);
+      });
+      if (candidatas.length === 1) fila = candidatas[0];
+      if (candidatas.length > 1) { sinEmparejar.push(it.name); return; }
+    }
+
+    const importe = Number(it.amount) || 0;
+    let estado = 'Pendiente';
+    if (it.paid && it.paymentType === 'partial') estado = 'Pago parcial $' + (Number(it.paidAmount) || 0).toLocaleString('es-AR') + ' ' + hoy;
+    else if (it.paid) estado = 'Pagado ' + hoy;
+
+    if (fila < 0) {
+      fila = hoja.getLastRow() + 1;
+      const como = it.isAutoDebit ? 'Débito automático en tarjeta' + (it.card ? ' ' + it.card : '')
+        : it.isCardPayment ? 'Pago de tarjeta' : '';
+      hoja.getRange(fila, 1, 1, P_CLAVE).setValues([[it.name, '', importe, it.dueDay || '', 'Mensual', como, 'Platita', estado, '', it.name]]);
+    } else {
+      // No pisar con "Pendiente" un pago de este mes ya anotado (por ejemplo, a mano):
+      // "Pagado 15/12" o "Pagado 12/2026" cuentan como pagado en diciembre de 2026.
+      const estadoActual = String(hoja.getRange(fila, P_ESTADO).getDisplayValue()).trim();
+      const mm = mesActual.slice(5), aaaa = mesActual.slice(0, 4);
+      const pagadoEsteMes = /^Pagado/i.test(estadoActual) &&
+        (new RegExp('\\d{1,2}/' + mm + '$').test(estadoActual) || estadoActual.indexOf(mm + '/' + aaaa) >= 0);
+      if (!(estado === 'Pendiente' && pagadoEsteMes)) hoja.getRange(fila, P_ESTADO).setValue(estado);
+      if (importe > 0) hoja.getRange(fila, P_IMPORTE).setValue(importe);
+      if (!hoja.getRange(fila, P_CLAVE).getValue()) hoja.getRange(fila, P_CLAVE).setValue(it.name);
+    }
+    hechos++;
+  });
+  return { hechos: hechos, sinEmparejar: sinEmparejar };
 }
 
 function json_(obj) {

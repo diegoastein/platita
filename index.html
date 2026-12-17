@@ -303,7 +303,8 @@ db.enablePersistence({ synchronizeTabs: true }).catch(err => { console.warn("Off
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'mi-app-finanzas-v1';
 
 // --- CONEXIÓN CON LA PLANILLA "GASTOS EXTRAS" (Google Sheets vía Apps Script) ---
-// Cada gasto diario se manda a la planilla con su id de Platita, para no duplicarlo.
+// Gastos diarios -> "Gastos extras" (una fila por gasto, con su id de Platita).
+// Gastos fijos -> "Pagos mensuales" (actualiza importe y estado del mes de la fila que corresponde).
 // La URL del Apps Script se guarda en Ajustes (settings/sheetSync), no en el código.
 const sheetSync = { url: '', cards: [] };
 const sheetPayloadItem = (id, t) => {
@@ -317,7 +318,14 @@ const sheetPayloadItem = (id, t) => {
     paymentMethod: t.paymentMethod || 'debit',
     card: card ? card.name : '',
     cuotas: t.cuotas || 1,
-    note: t.note || ''
+    note: t.note || '',
+    type: t.type || 'daily',
+    paid: !!t.paid,
+    paymentType: t.paymentType || 'full',
+    paidAmount: parseFloat(t.paidAmount) || 0,
+    dueDay: t.dueDay || null,
+    isAutoDebit: !!t.isAutoDebit,
+    isCardPayment: !!t.isCardPayment
   };
 };
 const syncToSheet = async (action, items) => {
@@ -604,6 +612,7 @@ const App = () => {
     if (!user || targetList.length === 0) return;
     const targetType = isIncome ? 'income' : 'recurring';
     const batch = db.batch();
+    const toSheet = [];
     const colRef = db.collection('artifacts').doc(appId).collection('users').doc(user.uid).collection('transactions');
     const d = new Date(navDate);
     const currentMonthStr = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
@@ -631,6 +640,7 @@ const App = () => {
       const amount = prevItem
         ? (prevItem.paymentType === 'partial' ? (parseFloat(prevItem.paidAmount) || parseFloat(prevItem.amount) || 0) : (parseFloat(prevItem.amount) || 0))
         : (t.amount || 0);
+      if (!isIncome) toSheet.push(sheetPayloadItem(newDoc.id, { name: t.name, amount, category: t.category, type: 'recurring', dueDay: t.dueDay || 1, paid: false, isAutoDebit: t.isAutoDebit, isCardPayment: t.isCardPayment, cardId: t.cardId, date: targetDateStr }));
       batch.set(newDoc, {
         name: t.name,
         amount,
@@ -649,6 +659,7 @@ const App = () => {
     if (added === 0) { showToast("Ya están todos los registros del mes"); return; }
     await batch.commit();
     showToast(isIncome ? `${added} ingreso(s) aplicado(s)` : `${added} gasto(s) fijo(s) aplicado(s)`);
+    if (toSheet.length) syncToSheet('upsert', toSheet);
   };
 
   const saveCards = (newCards) => {
@@ -663,13 +674,15 @@ const App = () => {
   };
 
   const sendMonthToSheet = async () => {
-    const daily = stats.currentMonthItems.filter(i => i.type === 'daily');
+    const gastos = stats.currentMonthItems.filter(i => i.type === 'daily' || i.type === 'recurring');
     if (!sheetSync.url) { showToast("Primero pegá la URL de la planilla"); return; }
-    if (daily.length === 0) { showToast("No hay gastos diarios este mes"); return; }
+    if (gastos.length === 0) { showToast("No hay gastos este mes"); return; }
     setSheetBusy(true);
-    const r = await syncToSheet('upsert', daily.map(i => sheetPayloadItem(i.id, i)));
+    const r = await syncToSheet('upsert', gastos.map(i => sheetPayloadItem(i.id, i)));
     setSheetBusy(false);
-    showToast(r.ok ? `${r.nuevos || 0} nuevo(s), ${r.actualizados || 0} actualizado(s) en la planilla` : "No se pudo mandar: " + r.error);
+    if (!r.ok) { showToast("No se pudo mandar: " + r.error); return; }
+    const sinPar = (r.sinEmparejar || []).length;
+    showToast(`Extras: ${r.nuevos || 0} nuevo(s), ${r.actualizados || 0} actualizado(s). Fijos: ${r.fijos || 0} al día` + (sinPar ? `, ${sinPar} sin emparejar` : ''));
   };
 
   const exportCSV = () => {
@@ -900,14 +913,14 @@ const App = () => {
             {/* PLANILLA GASTOS EXTRAS */}
             <SettingsSection title="Planilla de Gastos" minimized={minSheet} setMinimized={setMinSheet}>
               <p className="text-xs text-slate-500 mb-4">
-                Cada gasto diario que cargás se manda solo a tu planilla de Google. Pegá acá la URL de la aplicación web de Apps Script.
+                Los gastos diarios van solos a Gastos extras y los fijos actualizan Pagos mensuales. Pegá acá la URL de la aplicación web de Apps Script.
               </p>
               <form onSubmit={e => { e.preventDefault(); saveSheetUrl(e.target.url.value); }} className="flex gap-2 mb-4">
                 <input name="url" key={sheetUrl} defaultValue={sheetUrl} className="flex-1 p-4 bg-slate-50 border border-slate-100 rounded-2xl text-sm outline-none" placeholder="https://script.google.com/macros/s/.../exec" />
                 <button type="submit" className="bg-slate-900 text-white px-6 rounded-2xl font-black shadow-lg">Guardar</button>
               </form>
               <button onClick={sendMonthToSheet} disabled={sheetBusy || !sheetUrl} className="w-full flex items-center justify-center gap-3 bg-slate-50 border border-slate-100 p-5 rounded-2xl text-sm font-black text-slate-700 hover:bg-emerald-50 hover:border-emerald-200 hover:text-emerald-700 active:scale-95 transition-all disabled:opacity-50">
-                {sheetBusy ? 'Enviando...' : 'Enviar gastos diarios del mes a la planilla'}
+                {sheetBusy ? 'Enviando...' : 'Enviar los gastos del mes a las planillas'}
               </button>
             </SettingsSection>
 
@@ -1230,7 +1243,7 @@ const ItemCard = ({ item, accent, uid, categories, cards = [] }) => {
   const handleUpdate = (d) => {
     const clean = Object.fromEntries(Object.entries(d).filter(([, v]) => v !== undefined));
     db.collection('artifacts').doc(appId).collection('users').doc(uid).collection('transactions').doc(item.id).update(clean);
-    if ((clean.type || item.type) === 'daily') syncToSheet('upsert', [sheetPayloadItem(item.id, { ...item, ...clean })]);
+    if (['daily', 'recurring'].includes(clean.type || item.type)) syncToSheet('upsert', [sheetPayloadItem(item.id, { ...item, ...clean })]);
   };
   const handleDelete = () => {
     db.collection('artifacts').doc(appId).collection('users').doc(uid).collection('transactions').doc(item.id).delete();
