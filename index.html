@@ -302,6 +302,43 @@ const db = firebase.firestore();
 db.enablePersistence({ synchronizeTabs: true }).catch(err => { console.warn("Offline persistence:", err.code); });
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'mi-app-finanzas-v1';
 
+// --- CONEXIÓN CON LA PLANILLA "GASTOS EXTRAS" (Google Sheets vía Apps Script) ---
+// Cada gasto diario se manda a la planilla con su id de Platita, para no duplicarlo.
+// La URL del Apps Script se guarda en Ajustes (settings/sheetSync), no en el código.
+const sheetSync = { url: '', cards: [] };
+const sheetPayloadItem = (id, t) => {
+  const card = t.cardId ? sheetSync.cards.find(c => c.id === t.cardId) : null;
+  return {
+    id,
+    date: (t.date || '').split('T')[0],
+    name: t.name || '',
+    amount: parseFloat(t.amount) || 0,
+    category: t.category || '',
+    paymentMethod: t.paymentMethod || 'debit',
+    card: card ? card.name : '',
+    cuotas: t.cuotas || 1,
+    note: t.note || ''
+  };
+};
+const syncToSheet = async (action, items) => {
+  if (!sheetSync.url || !auth.currentUser || !items.length) return { ok: true, skipped: true };
+  try {
+    const idToken = await auth.currentUser.getIdToken();
+    // text/plain evita el preflight CORS, que Apps Script no contesta
+    const res = await fetch(sheetSync.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ idToken, action, items })
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Error de la planilla');
+    return data;
+  } catch (err) {
+    console.warn('[Planilla]', err);
+    return { ok: false, error: err.message };
+  }
+};
+
 // --- ICONOS ---
 const Icons = {
   Wallet: () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" /></svg>,
@@ -396,6 +433,9 @@ const App = () => {
   const [minCards, setMinCards] = useState(true);
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('platita-dark') === 'true');
   const [cards, setCards] = useState([]);
+  const [sheetUrl, setSheetUrl] = useState('');
+  const [minSheet, setMinSheet] = useState(true);
+  const [sheetBusy, setSheetBusy] = useState(false);
 
   useEffect(() => {
     if (darkMode) document.body.classList.add('dark');
@@ -456,8 +496,15 @@ const App = () => {
     const unsubCategories = rootRef.collection('settings').doc('categories').onSnapshot(doc => {
       if (doc.exists) setCategories([...DEFAULT_CATEGORIES, ...doc.data().custom]);
     });
-    return () => { unsubTrans(); unsubTemp(); unsubIncTemp(); unsubBudgets(); unsubCards(); unsubCategories(); };
+    const unsubSheet = rootRef.collection('settings').doc('sheetSync').onSnapshot(doc => {
+      const url = doc.exists ? (doc.data().url || '') : '';
+      sheetSync.url = url;
+      setSheetUrl(url);
+    });
+    return () => { unsubTrans(); unsubTemp(); unsubIncTemp(); unsubBudgets(); unsubCards(); unsubCategories(); unsubSheet(); };
   }, [user]);
+
+  useEffect(() => { sheetSync.cards = cards; }, [cards]);
 
   const stats = useMemo(() => {
     const month = navDate.getUTCMonth();
@@ -539,8 +586,13 @@ const App = () => {
         .filter(([, v]) => v !== undefined)
     );
     try {
-      await db.collection('artifacts').doc(appId).collection('users').doc(user.uid).collection('transactions').add(payload);
+      const ref = await db.collection('artifacts').doc(appId).collection('users').doc(user.uid).collection('transactions').add(payload);
       showToast("Registro agregado");
+      if (payload.type === 'daily') {
+        syncToSheet('upsert', [sheetPayloadItem(ref.id, payload)]).then(r => {
+          if (!r.ok) showToast("Guardado en Platita, pero no llegó a la planilla");
+        });
+      }
     } catch(err) {
       showToast("Error al guardar: " + err.message);
       console.error(err);
@@ -602,6 +654,22 @@ const App = () => {
   const saveCards = (newCards) => {
     setCards(newCards);
     db.collection('artifacts').doc(appId).collection('users').doc(user.uid).collection('settings').doc('cards').set({ cards: newCards });
+  };
+
+  const saveSheetUrl = (url) => {
+    const clean = (url || '').trim();
+    db.collection('artifacts').doc(appId).collection('users').doc(user.uid).collection('settings').doc('sheetSync').set({ url: clean });
+    showToast(clean ? "Planilla conectada" : "Planilla desconectada");
+  };
+
+  const sendMonthToSheet = async () => {
+    const daily = stats.currentMonthItems.filter(i => i.type === 'daily');
+    if (!sheetSync.url) { showToast("Primero pegá la URL de la planilla"); return; }
+    if (daily.length === 0) { showToast("No hay gastos diarios este mes"); return; }
+    setSheetBusy(true);
+    const r = await syncToSheet('upsert', daily.map(i => sheetPayloadItem(i.id, i)));
+    setSheetBusy(false);
+    showToast(r.ok ? `${r.nuevos || 0} nuevo(s), ${r.actualizados || 0} actualizado(s) en la planilla` : "No se pudo mandar: " + r.error);
   };
 
   const exportCSV = () => {
@@ -827,6 +895,20 @@ const App = () => {
                 <input name="cat" className="flex-1 p-4 bg-slate-50 border border-slate-100 rounded-2xl text-sm outline-none" placeholder="Nueva etiqueta..." />
                 <button type="submit" className="bg-slate-900 text-white px-6 rounded-2xl font-black shadow-lg">+</button>
               </form>
+            </SettingsSection>
+
+            {/* PLANILLA GASTOS EXTRAS */}
+            <SettingsSection title="Planilla de Gastos" minimized={minSheet} setMinimized={setMinSheet}>
+              <p className="text-xs text-slate-500 mb-4">
+                Cada gasto diario que cargás se manda solo a tu planilla de Google. Pegá acá la URL de la aplicación web de Apps Script.
+              </p>
+              <form onSubmit={e => { e.preventDefault(); saveSheetUrl(e.target.url.value); }} className="flex gap-2 mb-4">
+                <input name="url" key={sheetUrl} defaultValue={sheetUrl} className="flex-1 p-4 bg-slate-50 border border-slate-100 rounded-2xl text-sm outline-none" placeholder="https://script.google.com/macros/s/.../exec" />
+                <button type="submit" className="bg-slate-900 text-white px-6 rounded-2xl font-black shadow-lg">Guardar</button>
+              </form>
+              <button onClick={sendMonthToSheet} disabled={sheetBusy || !sheetUrl} className="w-full flex items-center justify-center gap-3 bg-slate-50 border border-slate-100 p-5 rounded-2xl text-sm font-black text-slate-700 hover:bg-emerald-50 hover:border-emerald-200 hover:text-emerald-700 active:scale-95 transition-all disabled:opacity-50">
+                {sheetBusy ? 'Enviando...' : 'Enviar gastos diarios del mes a la planilla'}
+              </button>
             </SettingsSection>
 
             {/* PREFERENCIAS */}
@@ -1148,8 +1230,12 @@ const ItemCard = ({ item, accent, uid, categories, cards = [] }) => {
   const handleUpdate = (d) => {
     const clean = Object.fromEntries(Object.entries(d).filter(([, v]) => v !== undefined));
     db.collection('artifacts').doc(appId).collection('users').doc(uid).collection('transactions').doc(item.id).update(clean);
+    if ((clean.type || item.type) === 'daily') syncToSheet('upsert', [sheetPayloadItem(item.id, { ...item, ...clean })]);
   };
-  const handleDelete = () => db.collection('artifacts').doc(appId).collection('users').doc(uid).collection('transactions').doc(item.id).delete();
+  const handleDelete = () => {
+    db.collection('artifacts').doc(appId).collection('users').doc(uid).collection('transactions').doc(item.id).delete();
+    if (item.type === 'daily') syncToSheet('delete', [{ id: item.id }]);
+  };
   const onSaveEdit = () => {
     const { id: _id, createdAt: _ca, ...rest } = editData;
     handleUpdate({ ...rest, amount: parseLocaleNumber(editData.amount), dueDay: parseInt(editData.dueDay) || 1 });
