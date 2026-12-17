@@ -293,6 +293,7 @@ function leer_(pagosId) {
         vencimiento: textos[i][P_VTO - 1],
         estado: textos[i][P_ESTADO - 1],
         fuente: textos[i][P_FUENTE - 1],
+        como: textos[i][P_COMO - 1],
         clave: String(r[P_CLAVE - 1] || '').trim()
       });
     });

@@ -367,6 +367,32 @@ const sheetRequest = async (payload) => {
 const normTxt = (t) => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
 const PALABRAS_VACIAS = ['de', 'del', 'la', 'el', 'los', 'las', 'y', 'en', 'tarjeta', 'cuota', 'pago', 'mensual'];
 const palabrasDe = (t) => normTxt(t).split(' ').filter(w => w.length >= 3 && !PALABRAS_VACIAS.includes(w));
+// "Cómo se paga" de Pagos mensuales -> débito automático en tarjeta (y cuál, si la planilla la nombra).
+// Las filas de las propias tarjetas ("Tarjeta Visa", "Débito automático del saldo total") no cuentan:
+// son el pago del resumen, no un gasto que se debita de la tarjeta.
+const pagoDeFila = (f, cards) => {
+  if (!f || /^tarjeta\b/.test(normTxt(f.item))) return null;
+  const como = ' ' + normTxt(f.como).replace(/\bmc\b|\bmaster\b/g, 'mastercard') + ' ';
+  if (!/ debit/.test(como) || !/ (tarjeta|visa|mastercard|amex|american|tc) /.test(como)) return null;
+  const enComo = como.trim().split(' ');
+  const deTarjeta = (c) => palabrasDe(c.name).filter(w => !['banco', 'credito'].includes(w));
+  const posibles = (cards || []).filter(c => { const w = deTarjeta(c); return w.length && w.every(x => enComo.includes(x)); });
+  return { isAutoDebit: true, cardId: posibles.length === 1 ? posibles[0].id : null };
+};
+// Selector de tarjeta para un fijo que la planilla marca como débito automático
+const ElegirTarjeta = ({ s, cards, sugerida, pullCard, setPullCard }) => {
+  const valor = pullCard[s.key] !== undefined ? pullCard[s.key] : (sugerida || '');
+  if (!cards || !cards.length) return <p className="text-xs text-indigo-500 font-bold">Débito automático (no tenés tarjetas cargadas en Platita)</p>;
+  return (
+    <label className="text-xs text-indigo-600 font-bold flex items-center gap-2 mt-1">
+      Tarjeta:
+      <select value={valor} onChange={e => setPullCard(prev => ({ ...prev, [s.key]: e.target.value }))} className="p-1.5 bg-white border border-indigo-100 rounded-xl text-xs font-black outline-none">
+        <option value="">Elegí la tarjeta</option>
+        {cards.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+    </label>
+  );
+};
 const categoriaFijo = (t) => {
   const n = normTxt(t);
   if (/\b(luz|edesur|edenor)\b/.test(n)) return 'Luz / Electricidad';
@@ -565,6 +591,7 @@ const App = () => {
   };
   useEffect(() => { if (user && sheetUrl) pullFromSheet(); }, [user, sheetUrl]);
 
+  const [pullCard, setPullCard] = useState({});
   const sheetSuggestions = useMemo(() => {
     if (!sheetPull) return [];
     const now = new Date();
@@ -580,9 +607,14 @@ const App = () => {
         // Ya está en Platita: solo se propone si Claude anotó otro monto o vencimiento
         const cambios = {};
         if (Math.abs((parseFloat(match.amount) || 0) - f.importe) > 0.5) cambios.amount = f.importe;
-        if (f.dia && Number(match.dueDay) !== f.dia) cambios.dueDay = f.dia;
+        if (f.dia && Number(match.dueDay) !== f.dia && !match.isAutoDebit) cambios.dueDay = f.dia;
+        const pago = pagoDeFila(f, cards);
+        if (pago && !match.isAutoDebit && !match.isCardPayment) {
+          cambios.isAutoDebit = true;
+          if (pago.cardId && !match.cardId) cambios.cardId = pago.cardId;
+        }
         if (!Object.keys(cambios).length) return;
-        const key = `fijo:${normTxt(match.name)}:${f.importe}:${f.dia || ''}`;
+        const key = `fijo:${normTxt(match.name)}:${f.importe}:${f.dia || ''}${cambios.isAutoDebit ? ':auto' : ''}`;
         if (pullDismissed.includes(key) || pullDone.includes(key)) return;
         out.push({ key, kind: 'fijoCambio', f, match, cambios });
       } else if (!f.clave) {
@@ -595,7 +627,7 @@ const App = () => {
         // ¿Ya lo tiene en Platita con otro nombre? (todas las palabras del fijo están en Ítem + Empresa)
         const deLaFila = palabrasDe(f.item + ' ' + f.empresa);
         const parecidos = fijosMes.filter(i => { const w = palabrasDe(i.name); return w.length && w.every(x => deLaFila.includes(x)); });
-        out.push({ key, ref, kind: 'fijoNuevo', f, nombre: f.empresa ? `${f.item} ${f.empresa}` : f.item, pagado, parecido: parecidos.length === 1 ? parecidos[0] : null });
+        out.push({ key, ref, kind: 'fijoNuevo', f, nombre: f.empresa ? `${f.item} ${f.empresa}` : f.item, pagado, pago: pagoDeFila(f, cards), parecido: parecidos.length === 1 ? parecidos[0] : null });
       }
     });
     (sheetPull.ingresos || []).forEach(g => {
@@ -607,7 +639,7 @@ const App = () => {
       out.push({ key, ref, kind: 'ingreso', g, parecido });
     });
     return out;
-  }, [sheetPull, items, pullDismissed, pullDone]);
+  }, [sheetPull, items, cards, pullDismissed, pullDone]);
 
   const userRef = () => db.collection('artifacts').doc(appId).collection('users').doc(user.uid);
   const marcarHecho = (s) => setPullDone(prev => [...prev, s.key]);
@@ -623,7 +655,15 @@ const App = () => {
   const confirmarSugerencia = async (s, vincular = false) => {
     try {
       if (s.kind === 'fijoCambio') {
-        await userRef().collection('transactions').doc(s.match.id).update(s.cambios);
+        const cambios = { ...s.cambios };
+        if (cambios.isAutoDebit) {
+          const elegida = pullCard[s.key] !== undefined ? pullCard[s.key] : (cambios.cardId || s.match.cardId || null);
+          cambios.cardId = elegida || null;
+          // La plantilla del fijo también, así el mes que viene ya entra como débito automático
+          const tpl = templates.find(t => normTxt(t.name) === normTxt(s.match.name));
+          if (tpl) await userRef().collection('recurringTemplates').doc(tpl.id).update({ isAutoDebit: true, isCardPayment: false, cardId: cambios.cardId });
+        }
+        await userRef().collection('transactions').doc(s.match.id).update(cambios);
         marcarHecho(s);
         showToast('Fijo actualizado');
         return;
@@ -640,6 +680,8 @@ const App = () => {
         await userRef().collection('transactions').add({
           name: s.nombre, amount: s.f.importe, type: 'recurring', category: categoriaFijo(s.nombre),
           dueDay: s.f.dia || 1, date: new Date().toISOString().split('T')[0] + 'T12:00:00Z', paid: s.pagado,
+          isAutoDebit: !!s.pago, isCardPayment: false,
+          cardId: s.pago ? ((pullCard[s.key] !== undefined ? pullCard[s.key] : s.pago.cardId) || null) : null,
           note: 'Cargado por Claude desde Pagos mensuales', sheetRef: s.ref,
           createdAt: firebase.firestore.FieldValue.serverTimestamp()
         });
@@ -987,12 +1029,14 @@ const App = () => {
                 <div className="flex-1 text-sm text-slate-700">
                   {s.kind === 'fijoCambio' && (<>
                     <p className="font-black">{s.match.name}</p>
-                    <p>{s.cambios.amount !== undefined ? `Monto: ${formatCurrency(s.match.amount)} → ${formatCurrency(s.cambios.amount)}. ` : ''}{s.cambios.dueDay ? `Vence el ${s.cambios.dueDay}.` : ''}</p>
+                    <p>{s.cambios.amount !== undefined ? `Monto: ${formatCurrency(s.match.amount)} → ${formatCurrency(s.cambios.amount)}. ` : ''}{s.cambios.dueDay ? `Vence el ${s.cambios.dueDay}.` : ''}{s.cambios.isAutoDebit ? 'Pasa a débito automático en tarjeta.' : ''}</p>
+                    {s.cambios.isAutoDebit && <ElegirTarjeta s={s} cards={cards} sugerida={s.cambios.cardId || s.match.cardId} pullCard={pullCard} setPullCard={setPullCard} />}
                     {s.f.fuente && <p className="text-xs text-slate-500">{s.f.fuente}</p>}
                   </>)}
                   {s.kind === 'fijoNuevo' && (<>
                     <p className="font-black">Gasto fijo nuevo: {s.nombre}</p>
-                    <p>{formatCurrency(s.f.importe)}{s.f.dia ? `, vence el ${s.f.dia}` : ''}{s.pagado ? ', ya pagado este mes' : ''}</p>
+                    <p>{formatCurrency(s.f.importe)}{s.f.dia ? `, vence el ${s.f.dia}` : ''}{s.pagado ? ', ya pagado este mes' : ''}{s.pago ? ', débito automático en tarjeta' : ''}</p>
+                    {s.pago && <ElegirTarjeta s={s} cards={cards} sugerida={s.pago.cardId} pullCard={pullCard} setPullCard={setPullCard} />}
                     {s.f.fuente && <p className="text-xs text-slate-500">{s.f.fuente}</p>}
                     {s.parecido && <p className="text-xs text-amber-600 font-bold">¿Es tu fijo "{s.parecido.name}" ({formatCurrency(s.parecido.amount)})?</p>}
                   </>)}
